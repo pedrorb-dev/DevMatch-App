@@ -143,3 +143,18 @@ def test_geocode_ciudad_con_home_office_si_geocodifica(monkeypatch):
     assert result == pytest.approx((19.4071, -99.1906))
     assert len(calls) == 1
     assert calls[0]["params"]["q"] == "Miguel Hidalgo, México"
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["Ciudad de México DF", "Ciudad de México, DF", "Ciudad de México, D.F."],
+)
+def test_geocode_df_no_duplica_ciudad_de_mexico(monkeypatch, text):
+    calls, fake_get = capture_get([{"lat": "19.4326", "lon": "-99.1332"}])
+    monkeypatch.setattr(geocode_module.requests, "get", fake_get)
+
+    result = geocode_module.geocode(text, {})
+
+    assert result == pytest.approx((19.4326, -99.1332))
+    assert len(calls) == 1
+    assert calls[0]["params"]["q"] == "Ciudad de México"

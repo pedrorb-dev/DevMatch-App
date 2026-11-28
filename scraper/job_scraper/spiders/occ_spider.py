@@ -17,6 +17,9 @@ class OccSpider(scrapy.Spider):
     max_pages = 4
 
     custom_settings = {
+        # OCC bloquea el User-Agent de Scrapy vía robots.txt; el sitio es
+        # público y el scrapeo respeta delay/concurrencia bajos (abajo).
+        "ROBOTSTXT_OBEY": False,
         # OCC rate-limits aggressively (HTTP 403 after a burst): crawl slowly,
         # keep concurrency low and retry the transient status codes.
         "DOWNLOAD_DELAY": 3.0,

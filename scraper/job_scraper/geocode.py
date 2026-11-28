@@ -61,6 +61,14 @@ GENERIC_PARTS = {
 }
 _PARENTHETICAL = re.compile(r"\([^)]*\)")
 
+# "Ciudad de México DF" / "Ciudad de México, D.F." son duplicados: DF no
+# aporta geografía y Nominatim puede resolverlo a otra entidad.
+DF_PARTS = {"df", "d f", "distrito federal"}
+
+
+def _compact_city_part(text):
+    return re.sub(r"[^a-z0-9]+", " ", normalize_city(text)).strip()
+
 
 def _location_query(text):
     """Devuelve la parte geográfica de ``text``, o None si solo hay modalidad.
@@ -70,11 +78,16 @@ def _location_query(text):
     ``"Miguel Hidalgo, Home Office, México"`` -> ``"Miguel Hidalgo, México"``.
     """
     clean = _PARENTHETICAL.sub(" ", str(text or ""))
-    kept = [
-        part.strip()
-        for part in clean.split(",")
-        if part.strip() and normalize_city(part) not in NON_GEO_PARTS
-    ]
+    kept = []
+    for raw_part in clean.split(","):
+        part = raw_part.strip()
+        if not part:
+            continue
+        if normalize_city(part) in NON_GEO_PARTS or _compact_city_part(part) in DF_PARTS:
+            continue
+        part = re.sub(r"\s+(?:df|d\.f\.)\s*\.?$", "", part, flags=re.IGNORECASE).strip()
+        if part:
+            kept.append(part)
     if not any(normalize_city(part) not in GENERIC_PARTS for part in kept):
         return None
     return ", ".join(kept)

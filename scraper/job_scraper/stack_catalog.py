@@ -101,6 +101,24 @@ def canonical_tech(token):
     return text
 
 
+def is_known_tech(token):
+    """True si el token (alias o nombre) pertenece al catálogo canónico.
+
+    A diferencia de ``canonical_tech``, no devuelve True para texto arbitrario:
+    lo desconocido se conserva tal cual, pero aquí eso no debe contar como stack.
+    """
+    text = str(token or "").strip()
+    if not text:
+        return False
+
+    norm = _normalize_key(text)
+    if norm in STACK_KEYWORDS:
+        return True
+    if _compact_key(norm) in _STACK_KEYWORDS_BY_COMPACT:
+        return True
+    return any(alias in norm for alias, _ in _MULTIWORD_ALIASES)
+
+
 def stack_slug(tech, portal):
     """Slug del portal para un nombre/alias canónico, o None si no existe."""
     canonical = canonical_tech(tech)

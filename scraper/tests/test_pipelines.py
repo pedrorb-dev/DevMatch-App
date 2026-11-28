@@ -12,9 +12,23 @@ def geocode_sin_red(monkeypatch):
     monkeypatch.setattr(geocode, "geocode", lambda text, cache: None)
 
 
+class FakeLogger:
+    def debug(self, *args, **kwargs):
+        pass
+
+    def info(self, *args, **kwargs):
+        pass
+
+    def warning(self, *args, **kwargs):
+        pass
+
+    def error(self, *args, **kwargs):
+        pass
+
+
 class DummySpider:
     name = "hireline"
-    logger = None
+    logger = FakeLogger()
 
 
 def run_cleaning(item):
@@ -91,6 +105,48 @@ def test_cleaning_descarta_items_sin_titulo_o_url():
         pipeline.process_item(JobOfferItem(titulo="", empresa="X", url_oferta="https://x"), DummySpider())
     with pytest.raises(DropItem):
         pipeline.process_item(JobOfferItem(titulo="Dev", empresa="X", url_oferta=""), DummySpider())
+
+
+@pytest.mark.parametrize(
+    ("titulo", "descripcion", "tags"),
+    [
+        ("Cajero de banco", "Atención al cliente y manejo de caja", []),
+        ("Enfermero", "Cuidado de pacientes en el turno nocturno", []),
+        ("Vendedor de autos", "Buscamos vendedor con licencia", []),
+        ("Cajero de banco", "Manejo de caja", ["SAP"]),  # tag fuera del catálogo
+    ],
+)
+def test_cleaning_descarta_vacantes_que_no_son_ti(monkeypatch, titulo, descripcion, tags):
+    def fail(*args, **kwargs):
+        raise AssertionError("Una vacante no TI no debe geocodificarse")
+
+    monkeypatch.setattr(geocode, "geocode", fail)
+    item = JobOfferItem(
+        titulo=titulo,
+        empresa="ACME",
+        modalidad_raw="",
+        ubicacion_texto="Monterrey, México",
+        descripcion=descripcion,
+        tags_tecnologias=tags,
+        url_oferta="https://example.com/empleo/no-ti",
+    )
+
+    with pytest.raises(DropItem, match="Not a tech/IT vacancy"):
+        run_enrichment(run_cleaning(item))
+
+
+def test_cleaning_acepta_vacante_ti_solo_por_tag_del_catalogo():
+    item = JobOfferItem(
+        titulo="Especialista en procesos",
+        empresa="ACME",
+        modalidad_raw="",
+        ubicacion_texto="",
+        descripcion="Apoyar los procesos del equipo.",
+        tags_tecnologias=["FastApi"],
+        url_oferta="https://example.com/empleo/ti-por-tag",
+    )
+
+    assert run_cleaning(item)["titulo"] == "Especialista en procesos"
 
 
 def test_vacante_espanol_separa_conocimientos_deseables_y_ofrecemos():
@@ -191,6 +247,14 @@ def detect_experiencia(titulo, descripcion=""):
         ("Data Engineer", "2-4 years of experience in data pipelines", 2),
         # La regla de años explícitos gana a los indicadores de entrada/senior
         ("Becario de desarrollo", "Buscamos becario con 2 años de experiencia", 2),
+        # La edad y la antigüedad en el mercado no son años de experiencia
+        ("Desarrollador Java", "Edad: 25 años. Requisitos: 3 años de experiencia con Java", 3),
+        ("Backend Developer", "Age: 35 years. 2+ years of experience with Python", 2),
+        ("Desarrollador Java", "5 años en el mercado. Buscamos desarrollador con 1 año de experiencia", 1),
+        ("Desarrollador Java", "Trayectoria de 8 años en empresas de software", 1),
+        ("Desarrollador Java", "Edad: 25 años", 1),
+        # Cifras imposibles se tratan como sin experiencia
+        ("Desarrollador Java", "12 años de experiencia con Java", 0),
         # 2. Indicadores de entrada
         ("Becario de TI", "", 0),
         ("Practicante de desarrollo", "", 0),
@@ -522,6 +586,79 @@ def test_upsert_incluye_lat_lng_en_payload():
 )
 def test_upsert_coordena_invalida_se_vuelve_null(value, expected):
     assert SupabaseUpsertPipeline._coerce_coordenada(value) == expected
+
+
+# --- purga de vacantes antiguas ----------------------------------------------
+
+
+class FakeResult:
+    def __init__(self, data):
+        self.data = data
+
+
+class FakePurgeQuery:
+    def __init__(self, client, operation, table, rows):
+        self.client = client
+        self.operation = operation
+        self.table = table
+        self.rows = rows
+        self.filters = {}
+
+    def lt(self, column, value):
+        self.filters[("lt", column)] = value
+        return self
+
+    def eq(self, column, value):
+        self.filters[("eq", column)] = value
+        return self
+
+    def execute(self):
+        self.client.calls.append((self.operation, self.table, dict(self.filters)))
+        return FakeResult(self.rows)
+
+
+class FakePurgeTable:
+    def __init__(self, client, name):
+        self.client = client
+        self.name = name
+
+    def select(self, columns):
+        self.client.calls.append(("select_columns", self.name, columns))
+        rows = self.client.saved_rows if self.name == "saved_jobs" else self.client.old_rows
+        return FakePurgeQuery(self.client, "select", self.name, rows)
+
+    def delete(self):
+        return FakePurgeQuery(self.client, "delete", self.name, [])
+
+
+class FakePurgeClient:
+    def __init__(self, saved_rows, old_rows):
+        self.saved_rows = saved_rows
+        self.old_rows = old_rows
+        self.calls = []
+
+    def table(self, name):
+        assert name in {"saved_jobs", "vacantes"}
+        return FakePurgeTable(self, name)
+
+
+def test_purge_borra_por_id_y_conserva_vacantes_guardadas():
+    keep_id = "11111111-1111-1111-1111-111111111111"
+    delete_id = "22222222-2222-2222-2222-222222222222"
+    pipeline = SupabaseUpsertPipeline("https://supabase.test", "key")
+    pipeline.client = FakePurgeClient(
+        saved_rows=[{"job_id": keep_id}],
+        old_rows=[
+            {"id": keep_id, "created_at": "2020-01-01T00:00:00+00:00"},
+            {"id": delete_id, "created_at": "2020-01-01T00:00:00+00:00"},
+        ],
+    )
+
+    pipeline.close_spider(DummySpider())
+
+    assert ("select_columns", "vacantes", "id, created_at") in pipeline.client.calls
+    deletes = [call for call in pipeline.client.calls if call[0] == "delete"]
+    assert deletes == [("delete", "vacantes", {("eq", "id"): delete_id})]
 
 
 # --- detección de stack desde el catálogo (SPEC 12) --------------------------

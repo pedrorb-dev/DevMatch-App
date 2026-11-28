@@ -6,6 +6,10 @@ from job_scraper.spiders.occ_spider import OccSpider
 from job_scraper.utils.query_builder import SearchQueryBuilder
 
 
+def test_occ_spider_no_obedece_robots_txt():
+    assert OccSpider.custom_settings["ROBOTSTXT_OBEY"] is False
+
+
 def make_response(html, url="https://www.occ.com.mx/empleo/oferta/123456", meta=None):
     request = Request(url, meta=meta or {}) if meta else None
     return HtmlResponse(url=url, body=html.encode("utf-8"), encoding="utf-8", request=request)

@@ -31,6 +31,51 @@ def _normalize_text(text):
     return re.sub(r"\s+", " ", _strip_accents(str(text or "")).lower()).strip()
 
 
+# Compilados una sola vez: los reutilizan el filtro TI y el enriquecimiento.
+COMPILED_STACK_PATTERNS = [
+    (_compile_stack_pattern(pattern), canonical)
+    for pattern, canonical in stack_catalog.STACK_PATTERNS
+]
+
+# Roles que delatan una vacante de TI aunque el texto no nombre tecnologías
+# concretas del catálogo. El texto se normaliza antes de evaluarlos (sin
+# acentos, en minúsculas).
+TI_ROLE_PATTERNS = [
+    r"\bdesarrollo\b",
+    r"\bdesarrollador(?:a|es)?\b",
+    r"\bprogramador(?:a|es)?\b",
+    r"\bprogramacion\b",
+    r"\bingenieria\b",
+    r"\bingenier[oa]s?\b",
+    r"\bsoftware\b",
+    r"\bdeveloper\b",
+    r"\bengineer\b",
+    r"\bback[- ]?end\b",
+    r"\bfront[- ]?end\b",
+    r"\bfull[- ]?stack\b",
+    r"\bdevops\b",
+    r"\bdatos\b",
+    r"\bcientific[oa] de datos\b",
+    r"\banalista de (?:sistemas|datos|data|software|ti)\b",
+    r"\barquitecto de (?:software|sistemas|datos)\b",
+    r"\bsoporte (?:tecnico|de sistemas|ti|it)\b",
+    r"\btecnologias?\b",
+    r"\bsistemas\b",
+    r"\bti\b",
+    r"\bit\b",
+    r"\btech\b",
+    r"\bqa\b",
+    r"\btest(?:er|ing)?\b",
+    r"\bautomatizacion\b",
+    r"\bmobile\b",
+    r"\baplicaciones\b",
+    r"\bweb\b",
+    r"\bcloud\b",
+    r"\bciberseguridad\b",
+    r"\bseguridad informatica\b",
+]
+
+
 class DataCleaningPipeline:
     def _clean_string(self, value):
         if value is None:
@@ -72,6 +117,28 @@ class DataCleaningPipeline:
             cleaned.append(text)
         return cleaned
 
+    def _is_tech_role(self, adapter):
+        """Filtro TI: descarta vacantes que no son de tecnología.
+
+        Se evalúa antes de geocodificar/upsert para no gastar requests ni
+        llenar `vacantes` con ofertas de otros sectores. Un título de TI, una
+        tecnología del catálogo en título/descripción o un tag conocido basta.
+        """
+        titulo = _normalize_text(adapter.get("titulo"))
+        descripcion = _normalize_text(adapter.get("descripcion"))
+
+        if any(re.search(pattern, titulo) for pattern in TI_ROLE_PATTERNS):
+            return True
+
+        for pattern, _ in COMPILED_STACK_PATTERNS:
+            if re.search(pattern, titulo) or re.search(pattern, descripcion):
+                return True
+
+        return any(
+            stack_catalog.is_known_tech(tag)
+            for tag in adapter.get("tags_tecnologias") or []
+        )
+
     def process_item(self, item, spider):
         adapter = ItemAdapter(item)
 
@@ -98,16 +165,19 @@ class DataCleaningPipeline:
         if not adapter.get("titulo") or not adapter.get("url_oferta"):
             raise DropItem("Missing required field: titulo or url_oferta")
 
+        if not self._is_tech_role(adapter):
+            logger = getattr(spider, "logger", None)
+            if logger is not None:
+                logger.debug("Dropping non-IT vacancy: %s", adapter.get("url_oferta"))
+            raise DropItem("Not a tech/IT vacancy")
+
         return item
 
 
 class JobEnrichmentPipeline:
     # Derivadas del catálogo canónico; no hay listas de stacks duplicadas aquí.
     STACK_KEYWORDS = stack_catalog.STACK_KEYWORDS
-    STACK_PATTERNS = [
-        (_compile_stack_pattern(pattern), canonical)
-        for pattern, canonical in stack_catalog.STACK_PATTERNS
-    ]
+    STACK_PATTERNS = COMPILED_STACK_PATTERNS
 
     # Pre-filtro por título/descripción; el texto se normaliza (minúsculas, sin acentos).
     ENTRY_LEVEL_PATTERNS = [
@@ -192,16 +262,57 @@ class JobEnrichmentPipeline:
 
         return list(found.values())
 
+    # La edad o la trayectoria no son años de experiencia (SPEC datos).
+    AGE_CONTEXT_PATTERNS = [
+        r"\bedad\b",
+        r"\bage\b",
+        r"\banos en el mercado\b",
+        r"\btrayectoria\b",
+    ]
+
+    @classmethod
+    def _age_sentence(cls, text, start, end):
+        """Aísla la cláusula que contiene la cifra para no mezclar frases."""
+        previous = [
+            pos
+            for pos in (text.rfind(".", 0, start), text.rfind(";", 0, start), text.rfind("|", 0, start))
+            if pos != -1
+        ]
+        begin = max(previous) + 1 if previous else 0
+        following = [
+            pos
+            for pos in (text.find(".", end), text.find(";", end), text.find("|", end))
+            if pos != -1
+        ]
+        finish = min(following) if following else len(text)
+        return text[begin:finish]
+
+    @classmethod
+    def _is_age_context(cls, text, start, end):
+        sentence = cls._age_sentence(text, start, end)
+        return any(re.search(pattern, sentence) for pattern in cls.AGE_CONTEXT_PATTERNS)
+
+    @staticmethod
+    def _clamp_experiencia(value):
+        """Cifras imposibles (p. ej. una edad) se tratan como sin experiencia."""
+        return value if 0 <= value <= 10 else 0
+
     def _detect_experiencia_minima(self, adapter):
         text = _normalize_text(f"{adapter.get('titulo') or ''} {adapter.get('descripcion') or ''}")
 
         # 1. Años explícitos: "3 años", "2+ years", "1 a 3 años" (se toma el mínimo del rango)
-        rango = re.search(r"(\d{1,2})\s*(?:-|a|to)\s*(\d{1,2})\s*(?:anos|anios|ano|years?|yrs?)", text)
-        if rango:
-            return min(int(rango.group(1)), int(rango.group(2)))
-        explicito = re.search(r"(\d{1,2})\s*\+?\s*(?:anos|anios|ano|years?|yrs?)", text)
-        if explicito:
-            return int(explicito.group(1))
+        #    Se ignoran las cifras dentro de frases de edad/trayectoria.
+        range_pattern = r"(\d{1,2})\s*(?:-|a|to)\s*(\d{1,2})\s*(?:anos|anios|ano|years?|yrs?)"
+        for match in re.finditer(range_pattern, text):
+            if self._is_age_context(text, match.start(), match.end()):
+                continue
+            return self._clamp_experiencia(min(int(match.group(1)), int(match.group(2))))
+
+        explicit_pattern = r"(\d{1,2})\s*\+?\s*(?:anos|anios|ano|years?|yrs?)"
+        for match in re.finditer(explicit_pattern, text):
+            if self._is_age_context(text, match.start(), match.end()):
+                continue
+            return self._clamp_experiencia(int(match.group(1)))
 
         # 2. Indicador de entrada
         for pattern in self.ENTRY_LEVEL_PATTERNS:
@@ -377,27 +488,32 @@ class SupabaseUpsertPipeline:
             # Exclude vacantes referenced by saved_jobs
             saved_resp = self.client.table("saved_jobs").select("job_id").execute()
             saved_rows = getattr(saved_resp, "data", None) or []
-            saved_ids = [row.get("job_id") for row in saved_rows if isinstance(row, dict) and row.get("job_id")]
+            saved_ids = {
+                row.get("job_id")
+                for row in saved_rows
+                if isinstance(row, dict) and row.get("job_id")
+            }
 
             cutoff = (datetime.now(timezone.utc) - timedelta(days=15)).isoformat()
 
             if saved_ids:
-                # Delete old vacantes not in saved_jobs. Chunk to avoid very large filters.
-                # Fetch candidates and delete by id to be safe across postgrest versions.
+                # Fetch candidates and delete by the vacantes primary key (`id`).
+                # `job_id` only exists in saved_jobs, so selecting/deleting by it
+                # made this whole branch fail silently.
                 old_resp = (
                     self.client.table("vacantes")
-                    .select("job_id, created_at")
+                    .select("id, created_at")
                     .lt("created_at", cutoff)
                     .execute()
                 )
                 old_rows = getattr(old_resp, "data", None) or []
                 to_delete = [
-                    row.get("job_id")
+                    row.get("id")
                     for row in old_rows
-                    if isinstance(row, dict) and row.get("job_id") and row.get("job_id") not in set(saved_ids)
+                    if isinstance(row, dict) and row.get("id") and row.get("id") not in saved_ids
                 ]
-                for job_id in to_delete:
-                    self.client.table("vacantes").delete().eq("job_id", job_id).execute()
+                for vacante_id in to_delete:
+                    self.client.table("vacantes").delete().eq("id", vacante_id).execute()
                 spider.logger.info("Purged %d old vacantes (kept saved).", len(to_delete))
             else:
                 self.client.table("vacantes").delete().lt("created_at", cutoff).execute()
