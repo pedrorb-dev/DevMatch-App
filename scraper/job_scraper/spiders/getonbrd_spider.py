@@ -135,7 +135,10 @@ def _is_eligible(job_location_type, applicant_countries, address_countries):
 class GetOnBrdSpider(scrapy.Spider):
     name = "getonbrd"
     allowed_domains = ["getonbrd.com", "www.getonbrd.com"]
-    max_pages = 4
+    # Límites por run; el presupuesto global (REQUEST_BUDGET) reparte entre spiders.
+    max_pages = 1
+    LISTING_URL_LIMIT = 5
+    MAX_DETAILS_PER_PAGE = 3
 
     custom_settings = {
         # Get on Board puede limitar el crawl: ir lento, con poca concurrencia y
@@ -156,10 +159,15 @@ class GetOnBrdSpider(scrapy.Spider):
         },
     }
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, budget=None, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._seen_detail_urls = set()
         self._query_builder = None
+        self._budget = budget
+
+    def _allow(self):
+        """Consume una petición del presupuesto asignado a este spider."""
+        return self._budget is None or self._budget.acquire()
 
     @property
     def query_builder(self):
@@ -189,6 +197,8 @@ class GetOnBrdSpider(scrapy.Spider):
         for url in urls:
             if url in seen:
                 continue
+            if len(seen) >= self.LISTING_URL_LIMIT or not self._allow():
+                break
             seen.add(url)
             yield scrapy.Request(url, callback=self.parse, meta={"page": 1, "base_url": url})
 
@@ -343,20 +353,24 @@ class GetOnBrdSpider(scrapy.Spider):
         if not jobs and int(response.meta.get("page", 1)) == 1:
             self.logger.warning("No job cards found on %s", response.url)
 
+        followed = 0
         for job in jobs:
+            if followed >= self.MAX_DETAILS_PER_PAGE or not self._allow():
+                break
             title = job.get("title") or ""
             if title and not self.query_builder.should_follow_job(title):
                 self.logger.debug(
                     "Skipping %s (title=%r) by seniority pre-filter", job["url"], title
                 )
                 continue
+            followed += 1
             yield scrapy.Request(job["url"], callback=self.parse_detail)
 
         page = int(response.meta.get("page", 1))
         # `jobs` (no el conteo filtrado) maneja la paginación: el pre-filtro no
         # debe cortar el listado cuando una página es de títulos senior/entry.
         # Si la página no trae fichas nuevas, se detiene.
-        if page < self.max_pages and jobs:
+        if page < self.max_pages and jobs and self._allow():
             base_url = response.meta.get("base_url") or response.url
             yield scrapy.Request(
                 self._with_page(base_url, page + 1),

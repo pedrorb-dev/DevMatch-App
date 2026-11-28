@@ -29,7 +29,10 @@ MODALITY_PATTERN = re.compile(
 class ComputrabajoSpider(scrapy.Spider):
     name = "computrabajo"
     allowed_domains = ["mx.computrabajo.com"]
-    max_pages = 4
+    # Límites por run; el presupuesto global (REQUEST_BUDGET) reparte entre spiders.
+    max_pages = 1
+    LISTING_URL_LIMIT = 5
+    MAX_DETAILS_PER_PAGE = 3
 
     custom_settings = {
         # Computrabajo rate-limits aggressive crawls: crawl slowly, keep
@@ -50,10 +53,15 @@ class ComputrabajoSpider(scrapy.Spider):
         },
     }
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, budget=None, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._seen_detail_urls = set()
         self._query_builder = None
+        self._budget = budget
+
+    def _allow(self):
+        """Consume una petición del presupuesto asignado a este spider."""
+        return self._budget is None or self._budget.acquire()
 
     @property
     def query_builder(self):
@@ -81,6 +89,8 @@ class ComputrabajoSpider(scrapy.Spider):
         for url in urls:
             if url in seen:
                 continue
+            if len(seen) >= self.LISTING_URL_LIMIT or not self._allow():
+                break
             seen.add(url)
             yield scrapy.Request(url, callback=self.parse, meta={"page": 1, "base_url": url})
 
@@ -186,13 +196,17 @@ class ComputrabajoSpider(scrapy.Spider):
         if not jobs:
             self.logger.warning("No job cards found on %s", response.url)
 
+        followed = 0
         for job in jobs:
+            if followed >= self.MAX_DETAILS_PER_PAGE or not self._allow():
+                break
             title = job.get("title") or ""
             if title and not self.query_builder.should_follow_job(title):
                 self.logger.debug(
                     "Skipping %s (title=%r) by seniority pre-filter", job["url"], title
                 )
                 continue
+            followed += 1
             yield scrapy.Request(
                 job["url"],
                 callback=self.parse_detail,
@@ -202,7 +216,7 @@ class ComputrabajoSpider(scrapy.Spider):
         page = int(response.meta.get("page", 1))
         # `jobs` (not the filtered count) drives pagination: the pre-filter must
         # not cut the listing short when a page is full of senior/entry titles.
-        if page < self.max_pages and jobs:
+        if page < self.max_pages and jobs and self._allow():
             base_url = response.meta.get("base_url") or response.url
             yield scrapy.Request(
                 self._with_page(base_url, page + 1),

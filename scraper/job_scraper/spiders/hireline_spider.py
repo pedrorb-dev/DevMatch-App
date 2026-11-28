@@ -11,16 +11,24 @@ from ..utils.query_builder import SearchQueryBuilder
 class HirelineSpider(scrapy.Spider):
     name = "hireline"
     allowed_domains = ["hireline.io"]
-    max_pages = 5
+    # Límites por run; el presupuesto global (REQUEST_BUDGET) reparte entre spiders.
+    max_pages = 1
+    LISTING_URL_LIMIT = 5
+    MAX_DETAILS_PER_PAGE = 3
 
     custom_settings = {
         # Ensure only hireline.io is crawled by this spider; Supabase is accessed via API client.
     }
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, budget=None, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._seen_detail_urls = set()
         self._query_builder = None
+        self._budget = budget
+
+    def _allow(self):
+        """Consume una petición del presupuesto asignado a este spider."""
+        return self._budget is None or self._budget.acquire()
 
     @property
     def query_builder(self):
@@ -49,6 +57,8 @@ class HirelineSpider(scrapy.Spider):
         for url in urls:
             if url in seen:
                 continue
+            if len(seen) >= self.LISTING_URL_LIMIT or not self._allow():
+                break
             seen.add(url)
             yield scrapy.Request(url, callback=self.parse, meta={"page": 1, "base_url": url})
 
@@ -92,14 +102,18 @@ class HirelineSpider(scrapy.Spider):
                 self._seen_detail_urls.add(detail_url)
                 detail_hrefs.append((detail_url, self._extract_card_title(card)))
 
+        followed = 0
         for detail_url, title in detail_hrefs:
+            if followed >= self.MAX_DETAILS_PER_PAGE or not self._allow():
+                break
             if not self.query_builder.should_follow_job(title):
                 self.logger.debug("Skipping %s (title=%r) by seniority pre-filter", detail_url, title)
                 continue
+            followed += 1
             yield scrapy.Request(detail_url, callback=self.parse_detail)
 
         page = int(response.meta.get("page", 1))
-        if page < self.max_pages and detail_hrefs:
+        if page < self.max_pages and detail_hrefs and self._allow():
             next_page = page + 1
             base_url = response.meta.get("base_url") or response.url
             next_url = self._with_page(base_url, next_page)

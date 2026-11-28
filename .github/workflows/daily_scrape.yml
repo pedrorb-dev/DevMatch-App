@@ -15,6 +15,7 @@ jobs:
     env:
       SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
       SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      REQUEST_BUDGET: ${{ vars.REQUEST_BUDGET || '40' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -27,5 +28,5 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Run spiders (Hireline + OCCMundial)
+      - name: Run spiders (Hireline + Computrabajo + GetOnBrd)
         run: python run_spiders.py
