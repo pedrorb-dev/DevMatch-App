@@ -1,9 +1,12 @@
+from types import SimpleNamespace
+
 import pytest
 from scrapy.exceptions import DropItem
 
 from job_scraper import geocode
 from job_scraper.items import JobOfferItem
 from job_scraper.pipelines import DataCleaningPipeline, JobEnrichmentPipeline, SupabaseUpsertPipeline
+from job_scraper.stats import ScrapeRunStats
 
 
 @pytest.fixture(autouse=True)
@@ -540,20 +543,49 @@ def test_enrichment_deja_lat_lng_null_cuando_no_hay_coordenadas(monkeypatch):
     assert enriched["lng"] is None
 
 
+class FakeUpsertQuery:
+    def __init__(self, client, operation):
+        self.client = client
+        self.operation = operation
+        self.columns = ""
+        self.value = None
+
+    def select(self, columns):
+        self.columns = columns
+        return self
+
+    def eq(self, column, value):
+        assert column == "url_oferta"
+        self.value = value
+        return self
+
+    def limit(self, amount):
+        assert amount == 1
+        return self
+
+    def execute(self):
+        if self.operation == "select":
+            assert self.columns == "id"
+            rows = [{"id": "id-existente"}] if self.value in self.client.existing_urls else []
+            return SimpleNamespace(data=rows)
+        return None
+
+
 class FakeUpsertClient:
-    def __init__(self):
+    def __init__(self, existing_urls=()):
         self.upserts = []
+        self.existing_urls = set(existing_urls)
 
     def table(self, name):
         assert name == "vacantes"
         return self
 
+    def select(self, columns):
+        return FakeUpsertQuery(self, "select").select(columns)
+
     def upsert(self, payload, on_conflict):
         self.upserts.append((payload, on_conflict))
-        return self
-
-    def execute(self):
-        return None
+        return FakeUpsertQuery(self, "upsert")
 
 
 def test_upsert_incluye_lat_lng_en_payload():
@@ -578,6 +610,66 @@ def test_upsert_incluye_lat_lng_en_payload():
     assert payload["lat"] == 25.6866
     assert payload["lng"] == -100.3161
     assert payload["ubicacion_texto"] == "Monterrey, México"
+
+
+def make_upsert_item(url):
+    return JobOfferItem(
+        titulo="Backend Developer",
+        empresa="ACME",
+        modalidad_raw="",
+        ubicacion_texto="",
+        descripcion="",
+        tags_tecnologias=[],
+        url_oferta=url,
+    )
+
+
+def test_upsert_distingue_insercion_de_actualizacion():
+    stats = ScrapeRunStats()
+    pipeline = SupabaseUpsertPipeline("https://supabase.test", "key", stats=stats)
+    pipeline.client = FakeUpsertClient(
+        existing_urls={"https://example.com/empleo/existente"}
+    )
+
+    pipeline.process_item(make_upsert_item("https://example.com/empleo/nuevo"), DummySpider())
+    pipeline.process_item(
+        make_upsert_item("https://example.com/empleo/existente"), DummySpider()
+    )
+
+    assert stats.inserted == 1
+    assert stats.updated == 1
+    assert stats.by_spider["hireline"]["inserted"] == 1
+    assert stats.by_spider["hireline"]["updated"] == 1
+
+
+def test_upsert_no_cuenta_dos_veces_la_misma_url_del_run():
+    stats = ScrapeRunStats()
+    pipeline = SupabaseUpsertPipeline("https://supabase.test", "key", stats=stats)
+    pipeline.client = FakeUpsertClient()
+    url = "https://example.com/empleo/repetido"
+
+    pipeline.process_item(make_upsert_item(url), DummySpider())
+    pipeline.process_item(make_upsert_item(url), DummySpider())
+
+    assert stats.inserted == 1
+    assert stats.updated == 1
+    assert stats.by_spider["hireline"]["duplicates_in_run"] == 1
+
+
+def test_upsert_fallido_se_contabiliza():
+    class FailingClient(FakeUpsertClient):
+        def upsert(self, payload, on_conflict):
+            raise RuntimeError("Supabase caído")
+
+    stats = ScrapeRunStats()
+    pipeline = SupabaseUpsertPipeline("https://supabase.test", "key", stats=stats)
+    pipeline.client = FailingClient()
+
+    pipeline.process_item(make_upsert_item("https://example.com/empleo/error"), DummySpider())
+
+    assert stats.inserted == 0
+    assert stats.failed_upserts == 1
+    assert stats.by_spider["hireline"]["failed_upserts"] == 1
 
 
 @pytest.mark.parametrize(

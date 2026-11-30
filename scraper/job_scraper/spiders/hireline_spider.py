@@ -5,16 +5,20 @@ from urllib.parse import urlencode, urlparse, urlunparse, parse_qsl
 
 import scrapy
 
-from ..utils.query_builder import SearchQueryBuilder
+from ..utils.query_builder import SearchQueryBuilder, rotate_url_window
 
 
 class HirelineSpider(scrapy.Spider):
     name = "hireline"
     allowed_domains = ["hireline.io"]
     # Límites por run; el presupuesto global (REQUEST_BUDGET) reparte entre spiders.
-    max_pages = 1
+    # Con 5 búsquedas rotadas × 2 páginas × 5 fichas se usan hasta 40 peticiones.
+    max_pages = 2
     LISTING_URL_LIMIT = 5
-    MAX_DETAILS_PER_PAGE = 3
+    MAX_DETAILS_PER_PAGE = 5
+
+    def _listing_urls(self, urls):
+        return rotate_url_window(urls, self.LISTING_URL_LIMIT)
 
     custom_settings = {
         # Ensure only hireline.io is crawled by this spider; Supabase is accessed via API client.
@@ -47,7 +51,7 @@ class HirelineSpider(scrapy.Spider):
             yield request
 
     def start_requests(self):
-        urls = self.query_builder.build_urls("hireline")
+        urls = self._listing_urls(self.query_builder.build_urls("hireline"))
         if not urls:
             self.logger.warning("SearchQueryBuilder returned no Hireline URLs; nothing to crawl.")
         self.logger.info("SearchQueryBuilder generated %d Hireline URLs", len(urls))

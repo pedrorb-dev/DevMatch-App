@@ -59,6 +59,21 @@ def test_budget_limite_negativo(limit):
         RequestBudget(limit)
 
 
+# --- rotación diaria de las búsquedas --------------------------------------
+
+
+def test_start_requests_rota_las_búsquedas_segun_el_dia(monkeypatch):
+    monkeypatch.setenv("SCRAPE_DAY", "1")
+    spider = HirelineSpider(budget=RequestBudget(40))
+    builder = make_builder(tech_count=12)
+    spider.query_builder = builder
+    all_urls = builder.build_urls("hireline")
+
+    requests = list(spider.start_requests())
+
+    assert [request.url for request in requests] == all_urls[5:10]
+
+
 # --- reparto entre spiders --------------------------------------------------
 
 
@@ -117,9 +132,11 @@ def test_parse_no_pide_mas_fichas_que_max_details_per_page(monkeypatch, spider_c
     monkeypatch.setattr(spider, "_extract_card_jobs", lambda response: jobs)
 
     requests = list(spider.parse(make_listing_response("https://example.com/listado")))
+    details = [request for request in requests if "/ficha/" in request.url]
 
-    assert len(requests) == spider.MAX_DETAILS_PER_PAGE
-    assert spider.max_pages == 1
+    assert len(details) == spider.MAX_DETAILS_PER_PAGE
+    assert len(requests) == spider.MAX_DETAILS_PER_PAGE + 1  # una petición de página 2
+    assert spider.max_pages == 2
 
 
 def test_parse_hireline_no_pide_mas_fichas_que_max_details_per_page():
@@ -151,8 +168,10 @@ def test_parse_hireline_no_pide_mas_fichas_que_max_details_per_page():
     spider.query_builder = make_builder(tech_count=1)
 
     requests = list(spider.parse(FakeResponse()))
+    details = [request for request in requests if "/empleo/" in request.url]
 
-    assert len(requests) == spider.MAX_DETAILS_PER_PAGE
+    assert len(details) == spider.MAX_DETAILS_PER_PAGE
+    assert len(requests) == spider.MAX_DETAILS_PER_PAGE + 1  # una petición de página 2
 
 
 # --- reparto del total entre spiders ---------------------------------------

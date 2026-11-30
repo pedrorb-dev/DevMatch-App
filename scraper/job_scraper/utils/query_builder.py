@@ -1,6 +1,8 @@
 
+import os
 import re
 import unicodedata
+from datetime import date, datetime, timezone
 from urllib.parse import quote_plus
 
 from supabase import create_client
@@ -31,6 +33,39 @@ def _slugify(text):
     text = _normalize_text(text)
     text = re.sub(r"[^a-z0-9]+", "-", text)
     return text.strip("-")
+
+
+def current_rotation_day():
+    """Día usado para rotar las búsquedas (UTC, o ``SCRAPE_DAY`` en tests)."""
+    raw = os.getenv("SCRAPE_DAY")
+    if raw:
+        try:
+            return int(raw)
+        except ValueError:
+            try:
+                return date.fromisoformat(raw).toordinal()
+            except ValueError:
+                pass
+    return datetime.now(timezone.utc).date().toordinal()
+
+
+def rotate_url_window(urls, limit, day=None):
+    """Devuelve hasta ``limit`` URLs, empezando por una ventana diaria.
+
+    Crawlear siempre las mismas primeras búsquedas hacía que el job diario
+    reinsertara las mismas vacantes. La ventana rota con el día para cubrir
+    todas las consultas disponibles a lo largo de la semana.
+    """
+    urls = list(urls)
+    limit = int(limit)
+    if not urls or limit <= 0:
+        return []
+    if len(urls) <= limit:
+        return urls
+
+    day = current_rotation_day() if day is None else int(day)
+    offset = (day % len(urls)) * limit
+    return list(dict.fromkeys(urls[(offset + index) % len(urls)] for index in range(limit)))
 
 
 # Indicadores de entrada en el título (bilingüe).

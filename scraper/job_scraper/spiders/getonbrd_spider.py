@@ -6,7 +6,7 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 import scrapy
 
 from ..items import JobOfferItem
-from ..utils.query_builder import SearchQueryBuilder
+from ..utils.query_builder import SearchQueryBuilder, rotate_url_window
 
 
 GETONBRD_BASE = "https://www.getonbrd.com"
@@ -136,9 +136,13 @@ class GetOnBrdSpider(scrapy.Spider):
     name = "getonbrd"
     allowed_domains = ["getonbrd.com", "www.getonbrd.com"]
     # Límites por run; el presupuesto global (REQUEST_BUDGET) reparte entre spiders.
-    max_pages = 1
+    # Con 5 búsquedas rotadas × 2 páginas × 5 fichas se usan hasta 40 peticiones.
+    max_pages = 2
     LISTING_URL_LIMIT = 5
-    MAX_DETAILS_PER_PAGE = 3
+    MAX_DETAILS_PER_PAGE = 5
+
+    def _listing_urls(self, urls):
+        return rotate_url_window(urls, self.LISTING_URL_LIMIT)
 
     custom_settings = {
         # Get on Board puede limitar el crawl: ir lento, con poca concurrencia y
@@ -186,7 +190,7 @@ class GetOnBrdSpider(scrapy.Spider):
             yield request
 
     def start_requests(self):
-        urls = self.query_builder.build_urls("getonbrd")
+        urls = self._listing_urls(self.query_builder.build_urls("getonbrd"))
         if not urls:
             self.logger.warning(
                 "SearchQueryBuilder returned no Get on Board URLs; nothing to crawl."

@@ -5,7 +5,7 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import scrapy
 
-from ..utils.query_builder import SearchQueryBuilder
+from ..utils.query_builder import SearchQueryBuilder, rotate_url_window
 
 
 COMPUTRABAJO_BASE = "https://mx.computrabajo.com"
@@ -30,9 +30,13 @@ class ComputrabajoSpider(scrapy.Spider):
     name = "computrabajo"
     allowed_domains = ["mx.computrabajo.com"]
     # Límites por run; el presupuesto global (REQUEST_BUDGET) reparte entre spiders.
-    max_pages = 1
+    # Con 5 búsquedas rotadas × 2 páginas × 5 fichas se usan hasta 40 peticiones.
+    max_pages = 2
     LISTING_URL_LIMIT = 5
-    MAX_DETAILS_PER_PAGE = 3
+    MAX_DETAILS_PER_PAGE = 5
+
+    def _listing_urls(self, urls):
+        return rotate_url_window(urls, self.LISTING_URL_LIMIT)
 
     custom_settings = {
         # Computrabajo rate-limits aggressive crawls: crawl slowly, keep
@@ -80,7 +84,7 @@ class ComputrabajoSpider(scrapy.Spider):
             yield request
 
     def start_requests(self):
-        urls = self.query_builder.build_urls("computrabajo")
+        urls = self._listing_urls(self.query_builder.build_urls("computrabajo"))
         if not urls:
             self.logger.warning("SearchQueryBuilder returned no Computrabajo URLs; nothing to crawl.")
         self.logger.info("SearchQueryBuilder generated %d Computrabajo URLs", len(urls))

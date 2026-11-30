@@ -9,7 +9,9 @@ Cloudflare serves a managed challenge (HTTP 403) to Scrapy.
 only started from the previous crawl's deferred. That keeps the crawls
 sequential while sharing settings, item pipelines and the reactor. A spider
 that fails does not abort the run: the error is logged and the remaining
-spiders still run, and ``main`` returns a non-zero exit code at the end.
+spiders still run, and ``main`` returns a non-zero exit code at the end. A run
+that finishes with zero *new* vacantes also fails: upserts returning HTTP 200
+may all be duplicates, which previously looked like a successful run.
 """
 
 import logging
@@ -23,12 +25,17 @@ from twisted.python.failure import Failure
 
 from job_scraper.budget import RequestBudget
 from job_scraper.notify import notify_full_matches
+from job_scraper.stats import ScrapeRunStats
 from job_scraper.spiders.computrabajo_spider import ComputrabajoSpider
 from job_scraper.spiders.getonbrd_spider import GetOnBrdSpider
 from job_scraper.spiders.hireline_spider import HirelineSpider
 
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_REQUEST_BUDGET = 120
+MIN_BUDGET_PER_SPIDER = 20
+DEFAULT_MIN_NEW_VACANCIES = 1
 
 # OCC queda fuera del run: Cloudflare sirve un "managed challenge" (HTTP 403)
 # que Scrapy no puede resolver desde la IP del runner de GitHub Actions.
@@ -47,20 +54,36 @@ def allocate_budgets(total, count):
 
 def main():
     settings = get_project_settings()
+    stats = ScrapeRunStats()
+    # El pipeline de Supabase lee el mismo objeto para contar altas/reactualizaciones.
+    settings.set("SCRAPE_RUN_STATS", stats, priority="cmdline")
     process = CrawlerProcess(settings)
     failed = []
 
     try:
-        request_limit = int(os.getenv("REQUEST_BUDGET", "40"))
+        request_limit = int(os.getenv("REQUEST_BUDGET", str(DEFAULT_REQUEST_BUDGET)))
     except (TypeError, ValueError):
-        logger.warning("REQUEST_BUDGET inválido; se usa el default de 40")
-        request_limit = 40
+        logger.warning(
+            "REQUEST_BUDGET inválido; se usa el default de %d", DEFAULT_REQUEST_BUDGET
+        )
+        request_limit = DEFAULT_REQUEST_BUDGET
+    if request_limit <= 0:
+        logger.warning("REQUEST_BUDGET debe ser positivo; se usa %d", DEFAULT_REQUEST_BUDGET)
+        request_limit = DEFAULT_REQUEST_BUDGET
+
     budgets = allocate_budgets(request_limit, len(SPIDERS))
     logger.info(
         "Presupuesto total de peticiones: %d (%s)",
         request_limit,
         ", ".join(f"{name}={limit}" for (name, _), limit in zip(SPIDERS, budgets)),
     )
+    if budgets and min(budgets) < MIN_BUDGET_PER_SPIDER:
+        logger.warning(
+            "Presupuesto bajo: cada spider necesita ~%d peticiones para cubrir "
+            "5 búsquedas × 2 páginas. Considera subir REQUEST_BUDGET a %d.",
+            MIN_BUDGET_PER_SPIDER,
+            DEFAULT_REQUEST_BUDGET,
+        )
 
     def crawl_from(index):
         if index >= len(SPIDERS):
@@ -83,6 +106,8 @@ def main():
     # Starts the reactor and blocks until every chained crawl has finished.
     process.start()
 
+    logger.info("Resultado del scrapeo: %s", stats.summary())
+
     try:
         notify_full_matches(
             settings.get("SUPABASE_URL"),
@@ -94,6 +119,24 @@ def main():
 
     if failed:
         print(f"Failed spiders: {', '.join(failed)}", file=sys.stderr)
+        return 1
+
+    try:
+        min_new = int(os.getenv("MIN_NEW_VACANCIES", str(DEFAULT_MIN_NEW_VACANCIES)))
+    except (TypeError, ValueError):
+        min_new = DEFAULT_MIN_NEW_VACANCIES
+
+    if stats.inserted < min_new:
+        logger.error(
+            "Run terminó con %d vacantes nuevas (mínimo esperado: %d). "
+            "Todos los upserts pueden ser duplicados; revisa búsquedas y presupuesto.",
+            stats.inserted,
+            min_new,
+        )
+        print(
+            f"Sin vacantes nuevas: {stats.summary()}",
+            file=sys.stderr,
+        )
         return 1
     return 0
 
