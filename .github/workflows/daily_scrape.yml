@@ -15,7 +15,8 @@ jobs:
     env:
       SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
       SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
-      REQUEST_BUDGET: ${{ vars.REQUEST_BUDGET || '40' }}
+      REQUEST_BUDGET: ${{ vars.REQUEST_BUDGET || '120' }}
+      MIN_NEW_VACANCIES: ${{ vars.MIN_NEW_VACANCIES || '1' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

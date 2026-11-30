@@ -21,6 +21,8 @@ from supabase import create_client
 
 from job_scraper.geocode import geocode, load_cache
 
+import utils.transport
+import utils.session
 logger = logging.getLogger(__name__)
 
 _ENV_PATHS = (

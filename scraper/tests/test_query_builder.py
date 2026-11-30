@@ -1,7 +1,14 @@
+from datetime import date
+
 import pytest
 
 from job_scraper.utils import query_builder
-from job_scraper.utils.query_builder import SearchQueryBuilder, should_follow_job
+from job_scraper.utils.query_builder import (
+    SearchQueryBuilder,
+    current_rotation_day,
+    rotate_url_window,
+    should_follow_job,
+)
 
 
 def make_builder(rows):
@@ -442,3 +449,31 @@ def test_slug_desconocido_usa_slugify_como_fallback():
     assert "https://www.occ.com.mx/empleos/de-haskell/" in builder.build_urls("occ")
     assert "https://mx.computrabajo.com/trabajo-de-haskell" in builder.build_urls("computrabajo")
     assert "https://www.getonbrd.com/jobs-haskell" in builder.build_urls("getonbrd")
+
+
+# --- rotación diaria de búsquedas -------------------------------------------
+
+
+def test_rotate_url_window_cambia_la_ventana_segun_el_dia():
+    urls = [f"https://example.com/q/{index}" for index in range(12)]
+
+    assert rotate_url_window(urls, 5, day=0) == urls[:5]
+    assert rotate_url_window(urls, 5, day=1) == urls[5:10]
+    assert rotate_url_window(urls, 5, day=2) == [urls[10], urls[11], urls[0], urls[1], urls[2]]
+
+
+def test_rotate_url_window_no_repite_urls_al_envolver():
+    urls = [f"u{index}" for index in range(12)]
+
+    assert len(set(rotate_url_window(urls, 5, day=2))) == 5
+
+
+def test_rotate_url_window_respeta_lista_corta_y_limite_cero():
+    assert rotate_url_window(["a", "b"], 5, day=7) == ["a", "b"]
+    assert rotate_url_window(["a", "b"], 0, day=7) == []
+
+
+def test_current_rotation_day_acepta_scrape_day(monkeypatch):
+    monkeypatch.setenv("SCRAPE_DAY", "2026-11-29")
+
+    assert current_rotation_day() == date(2026, 11, 29).toordinal()

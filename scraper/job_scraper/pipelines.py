@@ -7,6 +7,7 @@ from scrapy.exceptions import DropItem
 from supabase import create_client
 
 from job_scraper import geocode, stack_catalog
+from job_scraper.stats import ScrapeRunStats
 from job_scraper.utils import sectionizer
 
 
@@ -422,17 +423,39 @@ class JobEnrichmentPipeline:
 
 
 class SupabaseUpsertPipeline:
-    def __init__(self, supabase_url, supabase_key):
+    def __init__(self, supabase_url, supabase_key, stats=None):
         self.supabase_url = (supabase_url or "").strip()
         self.supabase_key = (supabase_key or "").strip()
         self.client = None
+        self.stats = stats if stats is not None else ScrapeRunStats()
 
     @classmethod
     def from_crawler(cls, crawler):
         return cls(
             supabase_url=crawler.settings.get("SUPABASE_URL"),
             supabase_key=crawler.settings.get("SUPABASE_SERVICE_ROLE_KEY"),
+            stats=crawler.settings.get("SCRAPE_RUN_STATS"),
         )
+
+    def _is_new_url(self, url, spider):
+        """Consulta si ``url_oferta`` ya existe antes de hacer el upsert.
+
+        Un ``upsert`` devuelve 200 tanto al insertar como al actualizar, así que
+        sin esta comprobación un run con 0 filas nuevas parece exitoso.
+        """
+        try:
+            response = (
+                self.client.table("vacantes")
+                .select("id")
+                .eq("url_oferta", url)
+                .limit(1)
+                .execute()
+            )
+            return not (getattr(response, "data", None) or [])
+        except Exception as exc:
+            # Fail-safe: ante duda no contamos la fila como nueva.
+            spider.logger.warning("No se pudo verificar la URL %s: %s", url, exc)
+            return False
 
     def open_spider(self, spider):
         if not self.supabase_url or not self.supabase_key:
@@ -475,10 +498,16 @@ class SupabaseUpsertPipeline:
             "lng": self._coerce_coordenada(adapter.get("lng")),
             "url_oferta": adapter.get("url_oferta") or "",
         }
+        url = payload["url_oferta"]
+        is_new = self._is_new_url(url, spider)
         try:
             self.client.table("vacantes").upsert(payload, on_conflict="url_oferta").execute()
         except Exception as exc:
-            spider.logger.error("Failed to upsert vacante '%s': %s", payload.get("url_oferta"), exc)
+            spider.logger.error("Failed to upsert vacante '%s': %s", url, exc)
+            self.stats.record_failure(getattr(spider, "name", None))
+            return item
+
+        self.stats.record(getattr(spider, "name", None), url, is_new=is_new)
         return item
 
     def close_spider(self, spider):
