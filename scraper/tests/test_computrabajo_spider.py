@@ -4,7 +4,7 @@ from scrapy.http import HtmlResponse, Request
 
 from job_scraper.pipelines import DataCleaningPipeline, JobEnrichmentPipeline
 from job_scraper.spiders.computrabajo_spider import ComputrabajoSpider
-from job_scraper.utils.query_builder import SearchQueryBuilder
+from job_scraper.utils.query_builder import ProfileLoadResult, SearchQueryBuilder
 
 
 DETAIL_URL = (
@@ -252,3 +252,35 @@ def test_end_to_end_desde_casa_es_remoto_y_url_canonica():
     assert enriched["url_oferta"] == DETAIL_URL
     assert "#" not in enriched["url_oferta"]
     assert "?" not in enriched["url_oferta"]
+
+
+# --- perfiles compartidos del run (SPEC 13) --------------------------------
+
+
+def test_spider_usa_perfiles_precargados_sin_consultar_supabase(monkeypatch):
+    profile_load = ProfileLoadResult(
+        rows=[{"stack": ["Python"], "experiencia_anos": 2}],
+        status="ok",
+        detail="1 perfiles cargados",
+    )
+
+    def fail_from_settings(_settings):
+        raise AssertionError("el spider no debe consultar Supabase si hay perfiles precargados")
+
+    monkeypatch.setattr(SearchQueryBuilder, "from_settings", fail_from_settings)
+
+    spider = ComputrabajoSpider(profile_load=profile_load)
+
+    assert spider.query_builder.stack == ["Python"]
+    assert spider.query_builder.profile_load is profile_load
+
+
+def test_spider_preserva_estado_de_carga_fallida():
+    profile_load = ProfileLoadResult(rows=[], status="query_error", detail="boom")
+
+    spider = ComputrabajoSpider(profile_load=profile_load)
+
+    assert spider.query_builder.profile_load is profile_load
+    assert spider.query_builder.build_urls("computrabajo") == [
+        "https://mx.computrabajo.com/trabajo-de-trainee-ti"
+    ]
