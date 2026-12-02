@@ -1,3 +1,4 @@
+import logging
 import re
 import unicodedata
 from datetime import datetime, timedelta, timezone
@@ -9,6 +10,9 @@ from supabase import create_client
 from job_scraper import geocode, stack_catalog
 from job_scraper.stats import ScrapeRunStats
 from job_scraper.utils import sectionizer
+
+
+logger = logging.getLogger(__name__)
 
 
 def _compile_stack_pattern(pattern):
@@ -427,14 +431,36 @@ class SupabaseUpsertPipeline:
         self.supabase_url = (supabase_url or "").strip()
         self.supabase_key = (supabase_key or "").strip()
         self.client = None
-        self.stats = stats if stats is not None else ScrapeRunStats()
+        if stats is None:
+            # Sin stats compartido no se crea una instancia nueva silenciosa:
+            # se usa el respaldo del proceso y se avisa fuerte.
+            logger.warning(
+                "SupabaseUpsertPipeline construido sin ScrapeRunStats compartido; "
+                "se usa la instancia de respaldo del proceso. El resumen final "
+                "podría no reflejar estos conteos si el run usa otra instancia."
+            )
+            stats = ScrapeRunStats.shared_fallback()
+        self.stats = stats
 
     @classmethod
     def from_crawler(cls, crawler):
+        stats = crawler.settings.get("SCRAPE_RUN_STATS")
+        if stats is None:
+            spider_name = getattr(getattr(crawler, "spider", None), "name", None)
+            if spider_name is None:
+                spider_name = getattr(crawler.spidercls, "name", "unknown")
+            logger.warning(
+                "SupabaseUpsertPipeline no recibió SCRAPE_RUN_STATS "
+                "(spider=%s); se usa la instancia compartida de respaldo. "
+                "El resumen de run_spiders no verá estos conteos. "
+                "Ejecuta el run con run_spiders.py para estadísticas fiables.",
+                spider_name,
+            )
+            stats = ScrapeRunStats.shared_fallback()
         return cls(
             supabase_url=crawler.settings.get("SUPABASE_URL"),
             supabase_key=crawler.settings.get("SUPABASE_SERVICE_ROLE_KEY"),
-            stats=crawler.settings.get("SCRAPE_RUN_STATS"),
+            stats=stats,
         )
 
     def _is_new_url(self, url, spider):

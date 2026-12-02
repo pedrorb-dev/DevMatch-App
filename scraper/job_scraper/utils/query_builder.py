@@ -1,13 +1,18 @@
 
+import logging
 import os
 import re
 import unicodedata
+from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from urllib.parse import quote_plus
 
 from supabase import create_client
 
 from job_scraper import stack_catalog
+
+
+logger = logging.getLogger(__name__)
 
 HIRELINE_BASE = "https://hireline.io"
 OCC_BASE = "https://www.occ.com.mx"
@@ -127,6 +132,131 @@ def should_follow_job(title, active_experience_levels):
     return True
 
 
+@dataclass
+class ProfileLoadResult:
+    """Resultado explícito de cargar ``user_profiles``.
+
+    ``status`` distingue las causas que antes se perdían en un ``except``
+    silencioso:
+
+    - ``"ok"``: la consulta devolvió al menos un perfil.
+    - ``"injected"``: las filas se pasaron por constructor (tests/run diario).
+    - ``"no_credentials"``: faltan ``SUPABASE_URL``/``SUPABASE_SERVICE_ROLE_KEY``.
+    - ``"query_error"``: la consulta a Supabase lanzó una excepción.
+    - ``"empty"``: la consulta funcionó pero devolvió 0 perfiles.
+    """
+
+    rows: list = field(default_factory=list)
+    status: str = "ok"
+    detail: str = ""
+
+    @property
+    def ok(self):
+        return self.status in ("ok", "injected")
+
+    def describe(self):
+        return f"status={self.status} ({self.detail})" if self.detail else f"status={self.status}"
+
+
+@dataclass(frozen=True)
+class ProfileSummary:
+    """Resumen legible de las filas de ``user_profiles`` (para logs del run)."""
+
+    count: int = 0
+    stack: tuple = ()
+    levels: tuple = ()
+
+    def describe(self):
+        return (
+            f"perfiles={self.count}, tecnologías={len(self.stack)}, "
+            f"niveles={list(self.levels)}"
+        )
+
+
+def summarize_profiles(rows):
+    """Extrae stack único y niveles activos de las filas de ``user_profiles``."""
+    stack = set()
+    levels = set()
+    count = 0
+
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        count += 1
+
+        raw_stack = row.get("stack")
+        if isinstance(raw_stack, str):
+            raw_stack = [raw_stack]
+        if isinstance(raw_stack, (list, tuple)):
+            for value in raw_stack:
+                if isinstance(value, str) and value.strip():
+                    stack.add(value.strip())
+
+        raw_level = row.get("experiencia_anos")
+        if raw_level is not None:
+            try:
+                levels.add(int(raw_level))
+            except (TypeError, ValueError):
+                continue
+
+    return ProfileSummary(
+        count=count,
+        stack=tuple(sorted(stack, key=str.lower)),
+        levels=tuple(sorted(levels)),
+    )
+
+
+def load_user_profiles(rows=None, *, client=None, supabase_url=None, supabase_key=None):
+    """Carga ``user_profiles`` una sola vez reportando explícitamente la causa.
+
+    Nunca inventa perfiles: si no hay credenciales, la consulta falla o devuelve
+    0 filas, el resultado es una lista vacía **con** ``status`` y log visible.
+    """
+    if rows is not None:
+        rows = list(rows)
+        return ProfileLoadResult(
+            rows=rows,
+            status="injected",
+            detail=f"{len(rows)} filas inyectadas por constructor",
+        )
+
+    url = (supabase_url or "").strip()
+    key = (supabase_key or "").strip()
+
+    if client is None and (not url or not key):
+        detail = "faltan SUPABASE_URL/SUPABASE_SERVICE_ROLE_KEY"
+        logger.warning(
+            "No se pudieron cargar user_profiles: %s. "
+            "Se continúa sin stack de perfiles (no se inventan búsquedas).",
+            detail,
+        )
+        return ProfileLoadResult(rows=[], status="no_credentials", detail=detail)
+
+    try:
+        if client is None:
+            client = create_client(url, key)
+        response = client.table("user_profiles").select("stack, experiencia_anos").execute()
+    except Exception as exc:
+        detail = f"{type(exc).__name__}: {exc}"
+        logger.error(
+            "Error consultando user_profiles: %s. "
+            "Se continúa sin stack de perfiles (no se inventan búsquedas).",
+            detail,
+            exc_info=True,
+        )
+        return ProfileLoadResult(rows=[], status="query_error", detail=detail)
+
+    data = getattr(response, "data", None) or []
+    if not data:
+        detail = "la consulta devolvió 0 perfiles"
+        logger.warning(
+            "user_profiles devolvió 0 perfiles; el run continuará sin stack configurado."
+        )
+        return ProfileLoadResult(rows=[], status="empty", detail=detail)
+
+    return ProfileLoadResult(rows=list(data), status="ok", detail=f"{len(data)} perfiles cargados")
+
+
 class SearchQueryBuilder:
     """Construye las URLs de búsqueda de cada plataforma a partir de `user_profiles`."""
 
@@ -150,13 +280,23 @@ class SearchQueryBuilder:
         "/trabajo-de-lider-tecnico-{slug}",
     )
 
-    def __init__(self, supabase_url=None, supabase_key=None, client=None, rows=None):
+    def __init__(
+        self,
+        supabase_url=None,
+        supabase_key=None,
+        client=None,
+        rows=None,
+        profile_load=None,
+    ):
         self._supabase_url = (supabase_url or "").strip()
         self._supabase_key = (supabase_key or "").strip()
         self._client = client
         # `rows` permite inyectar el resultado de user_profiles (tests).
         self._rows = rows
         self._profile = None
+        # Último resultado explícito de carga de perfiles (ver ProfileLoadResult).
+        # Si el run ya los precargó, se conserva tal cual para no perder la causa.
+        self.profile_load = profile_load
 
     @classmethod
     def from_settings(cls, settings):
@@ -177,45 +317,28 @@ class SearchQueryBuilder:
 
     def _fetch_user_profiles(self):
         if self._rows is not None:
+            if self.profile_load is None:
+                self.profile_load = load_user_profiles(rows=self._rows)
             return self._rows
         client = self._get_client()
-        if client is None:
-            return []
-        try:
-            response = client.table("user_profiles").select("stack, experiencia_anos").execute()
-            return getattr(response, "data", None) or []
-        except Exception:
-            return []
+        self.profile_load = load_user_profiles(
+            client=client,
+            supabase_url=self._supabase_url,
+            supabase_key=self._supabase_key,
+        )
+        if not self.profile_load.ok:
+            logger.warning(
+                "SearchQueryBuilder sin perfiles (%s); se generan solo rutas fail-safe.",
+                self.profile_load.describe(),
+            )
+        return self.profile_load.rows
 
     def _load_profile(self):
         if self._profile is not None:
             return self._profile
 
-        stack = set()
-        levels = set()
-        for row in self._fetch_user_profiles() or []:
-            if not isinstance(row, dict):
-                continue
-
-            raw_stack = row.get("stack")
-            if isinstance(raw_stack, str):
-                raw_stack = [raw_stack]
-            if isinstance(raw_stack, (list, tuple)):
-                for value in raw_stack:
-                    if isinstance(value, str) and value.strip():
-                        stack.add(value.strip())
-
-            raw_level = row.get("experiencia_anos")
-            if raw_level is not None:
-                try:
-                    levels.add(int(raw_level))
-                except (TypeError, ValueError):
-                    continue
-
-        self._profile = (
-            sorted(stack, key=str.lower),
-            tuple(sorted(levels)),
-        )
+        summary = summarize_profiles(self._fetch_user_profiles())
+        self._profile = (list(summary.stack), summary.levels)
         return self._profile
 
     @property
