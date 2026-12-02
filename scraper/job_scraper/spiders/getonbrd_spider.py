@@ -140,6 +140,8 @@ class GetOnBrdSpider(scrapy.Spider):
     max_pages = 2
     LISTING_URL_LIMIT = 5
     MAX_DETAILS_PER_PAGE = 5
+    # Estados de carga que son un fallo visible, no una ausencia real de stack.
+    PROFILE_LOAD_ERROR_STATUSES = frozenset({"no_credentials", "query_error"})
 
     def _listing_urls(self, urls):
         return rotate_url_window(urls, self.LISTING_URL_LIMIT)
@@ -163,22 +165,44 @@ class GetOnBrdSpider(scrapy.Spider):
         },
     }
 
-    def __init__(self, budget=None, *args, **kwargs):
+    def __init__(self, budget=None, profile_load=None, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._seen_detail_urls = set()
         self._query_builder = None
         self._budget = budget
+        self._profile_load = profile_load
 
     def _allow(self):
         """Consume una petición del presupuesto asignado a este spider."""
         return self._budget is None or self._budget.acquire()
 
     @property
+    def profile_load(self):
+        """Perfiles precargados por ``run_spiders`` (o ``None`` en modo standalone)."""
+        if self._profile_load is None:
+            crawler = getattr(self, "crawler", None)
+            if crawler is not None:
+                self._profile_load = crawler.settings.get("SCRAPE_PROFILE_LOAD")
+        return self._profile_load
+
+    @property
     def query_builder(self):
         # `self.settings` only exists once Scrapy attaches the crawler, so the
         # builder is created lazily on first use.
         if self._query_builder is None:
-            self._query_builder = SearchQueryBuilder.from_settings(self.settings)
+            profile_load = self.profile_load
+            if profile_load is not None:
+                # Sin consulta a Supabase: se usan las filas del run y se
+                # conserva el estado/causa de la carga compartida.
+                self._query_builder = SearchQueryBuilder(
+                    rows=profile_load.rows, profile_load=profile_load
+                )
+                self.logger.info(
+                    "Usando perfiles precargados del run (%s); sin consulta Supabase por spider.",
+                    profile_load.describe(),
+                )
+            else:
+                self._query_builder = SearchQueryBuilder.from_settings(self.settings)
         return self._query_builder
 
     @query_builder.setter
@@ -192,9 +216,7 @@ class GetOnBrdSpider(scrapy.Spider):
     def start_requests(self):
         urls = self._listing_urls(self.query_builder.build_urls("getonbrd"))
         if not urls:
-            self.logger.warning(
-                "SearchQueryBuilder returned no Get on Board URLs; nothing to crawl."
-            )
+            self._log_no_urls(self.query_builder.profile_load)
         self.logger.info("SearchQueryBuilder generated %d Get on Board URLs", len(urls))
 
         seen = set()
@@ -205,6 +227,31 @@ class GetOnBrdSpider(scrapy.Spider):
                 break
             seen.add(url)
             yield scrapy.Request(url, callback=self.parse, meta={"page": 1, "base_url": url})
+
+    def _log_no_urls(self, profile_load):
+        """Distingue un fallo de carga de perfiles de un stack realmente vacío.
+
+        Get on Board solo genera URLs a partir del stack de los perfiles (no
+        tiene rutas fail-safe en esta spec). Sin este log, un fallo de carga
+        parecía un crawl normal sin resultados.
+        """
+        status = getattr(profile_load, "status", None)
+        if status in self.PROFILE_LOAD_ERROR_STATUSES:
+            self.logger.error(
+                "Get on Board sin URLs: la carga de perfiles falló (%s). "
+                "No se inventan búsquedas genéricas; el run no crawlea Get on Board.",
+                profile_load.describe(),
+            )
+        elif profile_load is not None:
+            self.logger.warning(
+                "Get on Board sin URLs: 0 perfiles/stack reales (%s). "
+                "No hay búsquedas por tecnología que crawlear.",
+                profile_load.describe(),
+            )
+        else:
+            self.logger.warning(
+                "SearchQueryBuilder returned no Get on Board URLs; nothing to crawl."
+            )
 
     # --- helpers ----------------------------------------------------------
 

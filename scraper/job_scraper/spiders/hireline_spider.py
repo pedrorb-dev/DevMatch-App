@@ -24,22 +24,44 @@ class HirelineSpider(scrapy.Spider):
         # Ensure only hireline.io is crawled by this spider; Supabase is accessed via API client.
     }
 
-    def __init__(self, budget=None, *args, **kwargs):
+    def __init__(self, budget=None, profile_load=None, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._seen_detail_urls = set()
         self._query_builder = None
         self._budget = budget
+        self._profile_load = profile_load
 
     def _allow(self):
         """Consume una petición del presupuesto asignado a este spider."""
         return self._budget is None or self._budget.acquire()
 
     @property
+    def profile_load(self):
+        """Perfiles precargados por ``run_spiders`` (o ``None`` en modo standalone)."""
+        if self._profile_load is None:
+            crawler = getattr(self, "crawler", None)
+            if crawler is not None:
+                self._profile_load = crawler.settings.get("SCRAPE_PROFILE_LOAD")
+        return self._profile_load
+
+    @property
     def query_builder(self):
         # `self.settings` only exists once Scrapy attaches the crawler, so the
         # builder is created lazily on first use.
         if self._query_builder is None:
-            self._query_builder = SearchQueryBuilder.from_settings(self.settings)
+            profile_load = self.profile_load
+            if profile_load is not None:
+                # Sin consulta a Supabase: se usan las filas del run y se
+                # conserva el estado/causa de la carga compartida.
+                self._query_builder = SearchQueryBuilder(
+                    rows=profile_load.rows, profile_load=profile_load
+                )
+                self.logger.info(
+                    "Usando perfiles precargados del run (%s); sin consulta Supabase por spider.",
+                    profile_load.describe(),
+                )
+            else:
+                self._query_builder = SearchQueryBuilder.from_settings(self.settings)
         return self._query_builder
 
     @query_builder.setter

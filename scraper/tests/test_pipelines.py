@@ -1,7 +1,10 @@
+import copy
+import logging
 from types import SimpleNamespace
 
 import pytest
 from scrapy.exceptions import DropItem
+from scrapy.settings import Settings
 
 from job_scraper import geocode
 from job_scraper.items import JobOfferItem
@@ -13,6 +16,14 @@ from job_scraper.stats import ScrapeRunStats
 def geocode_sin_red(monkeypatch):
     """Los tests de pipelines no deben llamar a Nominatim."""
     monkeypatch.setattr(geocode, "geocode", lambda text, cache: None)
+
+
+@pytest.fixture(autouse=True)
+def fallback_stats_limpio():
+    """Aísla la instancia de respaldo de ``ScrapeRunStats`` entre tests."""
+    ScrapeRunStats.reset_shared_fallback()
+    yield
+    ScrapeRunStats.reset_shared_fallback()
 
 
 class FakeLogger:
@@ -678,6 +689,63 @@ def test_upsert_fallido_se_contabiliza():
 )
 def test_upsert_coordena_invalida_se_vuelve_null(value, expected):
     assert SupabaseUpsertPipeline._coerce_coordenada(value) == expected
+
+
+# --- propagación determinista de ScrapeRunStats (SPEC 13) -------------------
+
+
+def test_stats_sobrevive_al_deepcopy_de_settings_de_scrapy():
+    stats = ScrapeRunStats()
+    settings = Settings()
+    settings.set("SCRAPE_RUN_STATS", stats, priority="cmdline")
+
+    # Scrapy hace `settings.copy()` (deepcopy) por crawler.
+    copied = copy.deepcopy(settings)
+
+    assert copied.get("SCRAPE_RUN_STATS") is stats
+
+
+def test_pipeline_from_crawler_usa_el_stats_compartido():
+    stats = ScrapeRunStats()
+    settings = Settings(
+        {
+            "SUPABASE_URL": "https://supabase.test",
+            "SUPABASE_SERVICE_ROLE_KEY": "key",
+            "SCRAPE_RUN_STATS": stats,
+        }
+    )
+    crawler = SimpleNamespace(
+        settings=settings.copy(),
+        spider=SimpleNamespace(name="hireline"),
+        spidercls=None,
+    )
+
+    pipeline = SupabaseUpsertPipeline.from_crawler(crawler)
+
+    assert pipeline.stats is stats
+
+
+def test_pipeline_from_crawler_sin_stats_avisa_y_usa_respaldo_compartido(caplog):
+    settings = Settings(
+        {
+            "SUPABASE_URL": "https://supabase.test",
+            "SUPABASE_SERVICE_ROLE_KEY": "key",
+        }
+    )
+    crawler = SimpleNamespace(
+        settings=settings.copy(),
+        spider=SimpleNamespace(name="computrabajo"),
+        spidercls=None,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="job_scraper.pipelines"):
+        first = SupabaseUpsertPipeline.from_crawler(crawler)
+        second = SupabaseUpsertPipeline.from_crawler(crawler)
+
+    assert first.stats is second.stats
+    assert first.stats is ScrapeRunStats.shared_fallback()
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("SCRAPE_RUN_STATS" in message and "computrabajo" in message for message in messages)
 
 
 # --- purga de vacantes antiguas ----------------------------------------------

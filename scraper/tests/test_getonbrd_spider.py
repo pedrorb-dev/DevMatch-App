@@ -1,8 +1,10 @@
+import logging
+
 from scrapy.http import HtmlResponse, Request
 
 from job_scraper.pipelines import DataCleaningPipeline, JobEnrichmentPipeline
 from job_scraper.spiders.getonbrd_spider import GetOnBrdSpider
-from job_scraper.utils.query_builder import SearchQueryBuilder
+from job_scraper.utils.query_builder import ProfileLoadResult, SearchQueryBuilder
 
 
 DETAIL_URL = (
@@ -505,3 +507,103 @@ def test_parse_deduplica_empleos_y_jobs_y_detiene_paginacion_sin_fichas_nuevas()
 
     # La segunda página repite las mismas fichas: no hay peticiones nuevas.
     assert list(spider.parse(second_page)) == []
+
+
+# --- perfiles compartidos del run (SPEC 13) --------------------------------
+
+
+def test_spider_usa_perfiles_precargados_sin_consultar_supabase(monkeypatch):
+    profile_load = ProfileLoadResult(
+        rows=[{"stack": ["Python"], "experiencia_anos": 2}],
+        status="ok",
+        detail="1 perfiles cargados",
+    )
+
+    def fail_from_settings(_settings):
+        raise AssertionError("el spider no debe consultar Supabase si hay perfiles precargados")
+
+    monkeypatch.setattr(SearchQueryBuilder, "from_settings", fail_from_settings)
+
+    spider = GetOnBrdSpider(profile_load=profile_load)
+
+    assert spider.query_builder.stack == ["Python"]
+    assert spider.query_builder.profile_load is profile_load
+
+
+def test_spider_preserva_estado_de_carga_fallida():
+    profile_load = ProfileLoadResult(rows=[], status="no_credentials", detail="faltan credenciales")
+
+    spider = GetOnBrdSpider(profile_load=profile_load)
+
+    assert spider.query_builder.profile_load is profile_load
+    assert spider.query_builder.build_urls("getonbrd") == []
+
+
+# --- 0 URLs: causa visible y distinta según el perfil (SPEC 13, paso 7) -----
+
+
+def test_sin_urls_por_error_de_carga_loguea_error_visible(caplog):
+    profile_load = ProfileLoadResult(rows=[], status="query_error", detail="boom")
+    spider = GetOnBrdSpider(profile_load=profile_load)
+
+    with caplog.at_level(logging.ERROR, logger="getonbrd"):
+        requests = list(spider.start_requests())
+
+    assert requests == []
+    mensajes = [record.getMessage() for record in caplog.records]
+    assert any(
+        "la carga de perfiles falló" in mensaje and "query_error" in mensaje
+        for mensaje in mensajes
+    )
+    assert any("No se inventan búsquedas genéricas" in mensaje for mensaje in mensajes)
+
+
+def test_sin_urls_por_credenciales_faltantes_loguea_error_visible(caplog):
+    profile_load = ProfileLoadResult(
+        rows=[], status="no_credentials", detail="faltan SUPABASE_URL/SUPABASE_SERVICE_ROLE_KEY"
+    )
+    spider = GetOnBrdSpider(profile_load=profile_load)
+
+    with caplog.at_level(logging.ERROR, logger="getonbrd"):
+        requests = list(spider.start_requests())
+
+    assert requests == []
+    mensajes = [record.getMessage() for record in caplog.records]
+    assert any(
+        "la carga de perfiles falló" in mensaje and "no_credentials" in mensaje
+        for mensaje in mensajes
+    )
+
+
+def test_sin_urls_por_cero_perfiles_reales_loguea_warning_distinto(caplog):
+    profile_load = ProfileLoadResult(
+        rows=[], status="empty", detail="la consulta devolvió 0 perfiles"
+    )
+    spider = GetOnBrdSpider(profile_load=profile_load)
+
+    with caplog.at_level(logging.WARNING, logger="getonbrd"):
+        requests = list(spider.start_requests())
+
+    assert requests == []
+    mensajes = [record.getMessage() for record in caplog.records]
+    assert any(
+        "0 perfiles/stack reales" in mensaje and "0 perfiles" in mensaje
+        for mensaje in mensajes
+    )
+    assert not any("la carga de perfiles falló" in mensaje for mensaje in mensajes)
+
+
+def test_con_stack_no_loguea_causa_de_sin_urls(caplog):
+    profile_load = ProfileLoadResult(
+        rows=[{"stack": ["Python"], "experiencia_anos": 2}],
+        status="ok",
+        detail="1 perfiles cargados",
+    )
+    spider = GetOnBrdSpider(profile_load=profile_load)
+
+    with caplog.at_level(logging.INFO, logger="getonbrd"):
+        requests = list(spider.start_requests())
+
+    assert [request.url for request in requests] == [LISTING_URL]
+    mensajes = [record.getMessage() for record in caplog.records]
+    assert not any("sin URLs" in mensaje for mensaje in mensajes)

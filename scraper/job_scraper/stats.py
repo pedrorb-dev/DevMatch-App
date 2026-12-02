@@ -7,6 +7,12 @@ una inserción) y fallar cuando un día no se encontró nada nuevo.
 """
 
 
+# Instancia de respaldo única por proceso. Solo se usa cuando un crawler no
+# recibió ``SCRAPE_RUN_STATS`` (p. ej. ``scrapy crawl`` manual); nunca en el run
+# diario, que siempre inyecta el objeto compartido.
+_SHARED_FALLBACK = None
+
+
 class ScrapeRunStats:
     def __init__(self):
         self.inserted = 0
@@ -16,6 +22,31 @@ class ScrapeRunStats:
         # Evita contar dos veces la misma URL si aparece en búsquedas/páginas
         # distintas dentro del mismo run.
         self.seen_urls = set()
+
+    def __deepcopy__(self, memo):
+        """Mantiene la identidad al copiarse los settings de Scrapy.
+
+        ``Crawler.__init__`` hace ``settings.copy()`` (un ``deepcopy``), así que
+        sin esto cada crawler trabajaría con una copia de las estadísticas y
+        ``run_spiders.main()`` leería siempre ceros. El run es la unidad de
+        agregación: todas las copias deben ser el mismo objeto.
+        """
+        memo[id(self)] = self
+        return self
+
+    @classmethod
+    def shared_fallback(cls):
+        """Instancia de respaldo compartida por todos los crawlers del proceso."""
+        global _SHARED_FALLBACK
+        if _SHARED_FALLBACK is None:
+            _SHARED_FALLBACK = cls()
+        return _SHARED_FALLBACK
+
+    @classmethod
+    def reset_shared_fallback(cls):
+        """Olvida la instancia de respaldo (solo para tests)."""
+        global _SHARED_FALLBACK
+        _SHARED_FALLBACK = None
 
     def record(self, spider_name, url, *, is_new):
         """Registra el resultado de un upsert already-known/new para ``url``.
@@ -63,6 +94,47 @@ class ScrapeRunStats:
                 f"{name}: nuevas={bucket['inserted']}, actualizadas={bucket['updated']}"
             )
         return ", ".join(parts)
+
+    def explain_zero_new(self, profile_load=None):
+        """Causas accionables cuando el run no alcanza el mínimo de nuevas.
+
+        Distingue perfiles no cargados, spiders que no llegaron a producir
+        upserts (0 URLs/vacantes), upserts fallidos y corridas donde todo fue
+        actualización o duplicado. ``profile_load`` es duck-typed para no
+        acoplar este módulo con ``query_builder``.
+        """
+        causes = []
+
+        if profile_load is not None and not getattr(profile_load, "ok", True):
+            status = getattr(profile_load, "status", "desconocido")
+            detail = getattr(profile_load, "detail", "")
+            cause = f"perfiles no cargados ({status}"
+            cause += f": {detail})" if detail else ")"
+            causes.append(cause)
+
+        if not self.by_spider:
+            causes.append(
+                "0 URLs/vacantes: los spiders no llegaron a intentar ningún upsert "
+                "(revisa perfiles, búsquedas, presupuesto y selectores)"
+            )
+            return causes
+
+        if self.failed_upserts:
+            causes.append(f"{self.failed_upserts} upserts fallidos")
+
+        if self.updated and not self.inserted:
+            duplicates = sum(
+                bucket.get("duplicates_in_run", 0) for bucket in self.by_spider.values()
+            )
+            causes.append(
+                f"{self.updated} upserts fueron actualizaciones o duplicados "
+                f"({duplicates} repetidos dentro del run), ninguna vacante nueva"
+            )
+
+        if not causes:
+            causes.append("no se alcanzó el mínimo esperado de vacantes nuevas")
+
+        return causes
 
     def __repr__(self):
         return (
