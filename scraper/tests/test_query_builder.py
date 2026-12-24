@@ -1,4 +1,6 @@
 from datetime import date
+import logging
+from types import SimpleNamespace
 
 import pytest
 
@@ -477,3 +479,105 @@ def test_current_rotation_day_acepta_scrape_day(monkeypatch):
     monkeypatch.setenv("SCRAPE_DAY", "2026-11-29")
 
     assert current_rotation_day() == date(2026, 11, 29).toordinal()
+
+
+# --- carga explícita de perfiles (SPEC 13) ---------------------------------
+
+
+class _FakeQuery:
+    def __init__(self, data=None, error=None):
+        self._data = data
+        self._error = error
+
+    def select(self, *_args, **_kwargs):
+        return self
+
+    def execute(self):
+        if self._error is not None:
+            raise self._error
+        return SimpleNamespace(data=self._data)
+
+
+class _FakeClient:
+    def __init__(self, data=None, error=None):
+        self._data = data
+        self._error = error
+        self.queried_tables = []
+
+    def table(self, name):
+        self.queried_tables.append(name)
+        return _FakeQuery(data=self._data, error=self._error)
+
+
+def test_load_user_profiles_sin_credenciales_loguea_causa(caplog):
+    with caplog.at_level(logging.WARNING, logger=query_builder.__name__):
+        result = query_builder.load_user_profiles(supabase_url="", supabase_key="")
+
+    assert result.status == "no_credentials"
+    assert result.rows == []
+    assert result.ok is False
+    assert any("user_profiles" in record.message and "SUPABASE" in record.message for record in caplog.records)
+
+
+def test_load_user_profiles_error_de_consulta_loguea_excepcion(caplog):
+    client = _FakeClient(error=RuntimeError("boom"))
+
+    with caplog.at_level(logging.ERROR, logger=query_builder.__name__):
+        result = query_builder.load_user_profiles(client=client)
+
+    assert result.status == "query_error"
+    assert result.rows == []
+    assert "RuntimeError: boom" in result.detail
+    assert any(record.levelno >= logging.ERROR and "user_profiles" in record.message for record in caplog.records)
+    assert client.queried_tables == ["user_profiles"]
+
+
+def test_load_user_profiles_cero_perfiles_loguea_warning(caplog):
+    client = _FakeClient(data=[])
+
+    with caplog.at_level(logging.WARNING, logger=query_builder.__name__):
+        result = query_builder.load_user_profiles(client=client)
+
+    assert result.status == "empty"
+    assert result.rows == []
+    assert any("0 perfiles" in record.message for record in caplog.records)
+
+
+def test_load_user_profiles_ok_devuelve_filas():
+    rows = [{"stack": ["Java"], "experiencia_anos": 2}]
+    client = _FakeClient(data=rows)
+
+    result = query_builder.load_user_profiles(client=client)
+
+    assert result.status == "ok"
+    assert result.ok is True
+    assert result.rows == rows
+
+
+def test_load_user_profiles_filas_inyectadas_no_consultan_supabase():
+    result = query_builder.load_user_profiles(rows=[{"stack": ["Java"], "experiencia_anos": 2}])
+
+    assert result.status == "injected"
+    assert result.ok is True
+    assert len(result.rows) == 1
+
+
+def test_builder_sin_credenciales_reporta_causa_y_mantiene_urls_fail_safe(caplog):
+    builder = SearchQueryBuilder()
+
+    with caplog.at_level(logging.WARNING, logger=query_builder.__name__):
+        urls = builder.build_urls("getonbrd")
+
+    assert urls == []
+    assert builder.profile_load.status == "no_credentials"
+    assert any("sin perfiles" in record.message for record in caplog.records)
+
+
+def test_builder_con_error_de_consulta_no_lo_traga_silenciosamente(caplog):
+    builder = SearchQueryBuilder(client=_FakeClient(error=RuntimeError("network down")))
+
+    with caplog.at_level(logging.ERROR, logger=query_builder.__name__):
+        builder.build_urls("hireline")
+
+    assert builder.profile_load.status == "query_error"
+    assert any(record.levelno >= logging.ERROR for record in caplog.records)
